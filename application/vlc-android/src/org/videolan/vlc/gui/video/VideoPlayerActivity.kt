@@ -1027,6 +1027,7 @@ open class VideoPlayerActivity : AppCompatActivity(), PlaybackService.Callback, 
         }
         optionsDelegate = null
         overlayDelegate.onDestroy()
+        if (::touchDelegate.isInitialized) touchDelegate.release()
 
         // Dismiss the presentation when the activity is not visible.
         displayManager.release()
@@ -1179,6 +1180,7 @@ open class VideoPlayerActivity : AppCompatActivity(), PlaybackService.Callback, 
     private fun cleanUI() {
 
         rootView?.run { keepScreenOn = false }
+        if (::touchDelegate.isInitialized) touchDelegate.resetZoom()
 
         /* Stop listening for changes to media routes. */
         if (!isBenchmark) displayManager.removeMediaRouterCallback()
@@ -1581,6 +1583,7 @@ open class VideoPlayerActivity : AppCompatActivity(), PlaybackService.Callback, 
                 MediaPlayer.Event.Paused -> overlayDelegate.updateOverlayPausePlay()
                 MediaPlayer.Event.Opening -> {
                     forcedTime = -1
+                    if (::touchDelegate.isInitialized) touchDelegate.resetZoom()
                     if (!subtitlesExtraPath.isNullOrEmpty()) {
                         service.addSubtitleTrack(subtitlesExtraPath!!, true)
                         subtitlesExtraPath = null
@@ -1804,6 +1807,7 @@ open class VideoPlayerActivity : AppCompatActivity(), PlaybackService.Callback, 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode)
         service?.isInPiPMode?.value = isInPictureInPictureMode
+        if (isInPictureInPictureMode && ::touchDelegate.isInitialized) touchDelegate.resetZoom()
         service?.mediaplayer?.updateVideoSurfaces()
     }
 
@@ -2555,17 +2559,30 @@ open class VideoPlayerActivity : AppCompatActivity(), PlaybackService.Callback, 
     }
 
     /**
+     * Reset any active video pinch-zoom and pan state
+     */
+    fun resetZoom() {
+        if (::touchDelegate.isInitialized) touchDelegate.resetZoom()
+    }
+
+    /**
      * Callback called when a Control setting has been changed in the advanced options
      */
-    fun onChangedControlSetting(key: String) = when(key) {
-        KEY_AUDIO_BOOST -> isAudioBoostEnabled = settings.getBoolean(KEY_AUDIO_BOOST, true)
-        ENABLE_VOLUME_GESTURE, ENABLE_BRIGHTNESS_GESTURE, ENABLE_DOUBLE_TAP_SEEK, ENABLE_DOUBLE_TAP_PLAY, ENABLE_SWIPE_SEEK, ENABLE_SCALE_GESTURE, ENABLE_FASTPLAY -> touchDelegate.touchControls = generateTouchFlags()
-        SCREENSHOT_MODE -> {
-            touchDelegate.touchControls = generateTouchFlags()
-            overlayDelegate.updateScreenshotButton()
+    fun onChangedControlSetting(key: String) {
+        when (key) {
+            KEY_AUDIO_BOOST -> isAudioBoostEnabled = settings.getBoolean(KEY_AUDIO_BOOST, true)
+            ENABLE_VOLUME_GESTURE, ENABLE_BRIGHTNESS_GESTURE, ENABLE_DOUBLE_TAP_SEEK, ENABLE_DOUBLE_TAP_PLAY, ENABLE_SWIPE_SEEK, ENABLE_FASTPLAY -> touchDelegate.touchControls = generateTouchFlags()
+            ENABLE_SCALE_GESTURE -> {
+                touchDelegate.touchControls = generateTouchFlags()
+                if (touchDelegate.touchControls and TOUCH_FLAG_SCALE == 0) touchDelegate.resetZoom()
+            }
+            SCREENSHOT_MODE -> {
+                touchDelegate.touchControls = generateTouchFlags()
+                overlayDelegate.updateScreenshotButton()
+            }
+            ENABLE_SEEK_BUTTONS -> overlayDelegate.seekButtons = settings.getBoolean(ENABLE_SEEK_BUTTONS, false)
+            else -> {}
         }
-        ENABLE_SEEK_BUTTONS -> overlayDelegate.seekButtons = settings.getBoolean(ENABLE_SEEK_BUTTONS, false)
-        else -> {}
     }
 
     companion object {

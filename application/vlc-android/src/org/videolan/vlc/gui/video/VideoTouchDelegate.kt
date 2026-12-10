@@ -28,7 +28,6 @@ import androidx.constraintlayout.widget.ConstraintSet
 import androidx.core.view.ScaleGestureDetectorCompat
 import com.google.android.material.circularreveal.CircularRevealCompat
 import com.google.android.material.circularreveal.CircularRevealFrameLayout
-import org.videolan.libvlc.MediaPlayer
 import org.videolan.medialibrary.Tools
 import org.videolan.resources.AndroidDevices
 import org.videolan.resources.AndroidDevices.isTv
@@ -61,9 +60,13 @@ private const val TOUCH_TAP_SEEK = 4
 private const val TOUCH_IGNORE = 5
 private const val TOUCH_SCREENSHOT = 6
 private const val TOUCH_FASTPLAY = 7
+private const val TOUCH_PAN = 8
 
 private const val MIN_FOV = 20f
 private const val MAX_FOV = 150f
+private const val MIN_ZOOM = 1.0f
+private const val MAX_ZOOM = 5.0f
+private const val ZOOM_RESET_THRESHOLD = 1.03f
 //stick event
 private const val JOYSTICK_INPUT_DELAY = 300
 
@@ -72,8 +75,6 @@ class VideoTouchDelegate(private val player: VideoPlayerActivity,
                          var screenConfig: ScreenConfig,
                          private val tv: Boolean) {
 
-    private val resizeDelegate: VideoPlayerResizeDelegate
-        get() = player.resizeDelegate
     var handler = Handler(Looper.getMainLooper())
 
     var numberOfTaps = 0
@@ -90,6 +91,22 @@ class VideoTouchDelegate(private val player: VideoPlayerActivity,
     private var touchY = -1f
     private var touchX = -1f
     private var verticalTouchActive = false
+    private var activePointerId = MotionEvent.INVALID_POINTER_ID
+    private var wasScaling = false
+    private var lastFocusX = 0f
+    private var lastFocusY = 0f
+    private var lastDisplayedZoomPercent = -1
+    private val zoomState = VideoZoomState()
+    private var observedTargetView: View? = null
+    private var observedContainerView: View? = null
+    private val layoutChangeListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+        if (zoomState.isZoomed) {
+            applyZoomTransform(showInfo = false)
+        }
+    }
+
+    val isZoomed: Boolean
+        get() = zoomState.isZoomed
 
     private var lastMove: Long = 0
     private var savedRate: Float = 1f
@@ -148,6 +165,7 @@ class VideoTouchDelegate(private val player: VideoPlayerActivity,
                 if (!player.isLocked && touchAction != TOUCH_FASTPLAY) {
                     scaleGestureDetector.onTouchEvent(event)
                     if (scaleGestureDetector.isInProgress) {
+                        handler.removeCallbacksAndMessages(null)
                         touchAction = TOUCH_IGNORE
                         return true
                     }
@@ -155,7 +173,12 @@ class VideoTouchDelegate(private val player: VideoPlayerActivity,
                 // fov == 0f -> not a 360 video
                 if ((touchControls == 0  && player.fov == 0f) || player.isLocked) {
                     // locked or swipe disabled, only handle show/hide & ignore all actions
-                    if (event.action == MotionEvent.ACTION_UP && touchAction != TOUCH_IGNORE) player.overlayDelegate.toggleOverlay()
+                    if (event.actionMasked == MotionEvent.ACTION_UP) {
+                        if (touchAction != TOUCH_IGNORE && !wasScaling) player.overlayDelegate.toggleOverlay()
+                        wasScaling = false
+                    } else if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                        wasScaling = false
+                    }
                     return false
                 }
 
@@ -174,10 +197,12 @@ class VideoTouchDelegate(private val player: VideoPlayerActivity,
                 }
 
                 val now = System.currentTimeMillis()
-                when (event.action) {
+                when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         touchDownMs = now
                         verticalTouchActive = false
+                        wasScaling = false
+                        activePointerId = event.getPointerId(0)
                         // Audio
                         initTouchY = event.y
                         initTouchX = event.x
@@ -206,38 +231,86 @@ class VideoTouchDelegate(private val player: VideoPlayerActivity,
                         if (touchControls and TOUCH_FLAG_FASTPLAY != 0 && isInAllowedBounds(touchX, touchY))
                             handler.postDelayed(fastPlayRunnable, 250)
                     }
+                    MotionEvent.ACTION_POINTER_DOWN -> {
+                        if (event.pointerCount > 1 && touchAction == TOUCH_PAN) {
+                            touchAction = TOUCH_IGNORE
+                        }
+                    }
                     MotionEvent.ACTION_MOVE -> {
                         if ((touchControls and TOUCH_FLAG_SCREENSHOT == TOUCH_FLAG_SCREENSHOT) && event.pointerCount == 3 && touchAction != TOUCH_FASTPLAY) touchAction = TOUCH_SCREENSHOT
-                        if (touchAction == TOUCH_IGNORE || touchAction == TOUCH_FASTPLAY) return false
-                        // Mouse events for the core
-                        player.sendMouseEvent(MotionEvent.ACTION_MOVE, xTouch, yTouch)
+                        if (touchAction == TOUCH_IGNORE || touchAction == TOUCH_FASTPLAY || touchAction == TOUCH_SCREENSHOT) return false
 
                         if (player.fov == 0f) {
-                            // No volume/brightness action if coef < 2 or a secondary display is connected
-                            //TODO : Volume action when a secondary display is connected
-                            if (touchAction != TOUCH_TAP_SEEK && coef > 2 && player.isOnPrimaryDisplay) {
-                                if (!verticalTouchActive) {
-                                    if ((yChanged / screenConfig.yRange).absoluteValue >= 0.05) {
-                                        verticalTouchActive = true
-                                        touchY = event.y
-                                        touchX = event.x
+                            if (zoomState.isZoomed) {
+                                if (event.pointerCount == 1 && (touchAction == TOUCH_NONE || touchAction == TOUCH_PAN)) {
+                                    val pointerIndex = event.findPointerIndex(activePointerId).takeIf { it >= 0 } ?: 0
+                                    val curX = event.getX(pointerIndex)
+                                    val curY = event.getY(pointerIndex)
+                                    if (touchAction == TOUCH_NONE) {
+                                        val touchSlop = ViewConfiguration.get(player).scaledTouchSlop
+                                        val totalDx = curX - initTouchX
+                                        val totalDy = curY - initTouchY
+                                        if (totalDx * totalDx + totalDy * totalDy >= touchSlop * touchSlop) {
+                                            touchAction = TOUCH_PAN
+                                            handler.removeCallbacksAndMessages(null)
+                                            if (player.isShowing) player.overlayDelegate.hideOverlay(true)
+                                            touchX = curX
+                                            touchY = curY
+                                        }
+                                    } else {
+                                        panVideo(curX - touchX, curY - touchY)
+                                        touchX = curX
+                                        touchY = curY
                                     }
-                                    return false
                                 }
-                                touchY = event.y
-                                touchX = event.x
-                                doVerticalTouchAction(yChanged)
-                            } else if (initTouchX < screenConfig.metrics.widthPixels * 0.95) {
-                                // Seek (Right or Left move)
-                                doSeekTouch(deltaY.roundToInt(), xgesturesize, false)
+                            } else {
+                                // Mouse events for the core
+                                player.sendMouseEvent(MotionEvent.ACTION_MOVE, xTouch, yTouch)
+                                // No volume/brightness action if coef < 2 or a secondary display is connected
+                                //TODO : Volume action when a secondary display is connected
+                                if (touchAction != TOUCH_TAP_SEEK && coef > 2 && player.isOnPrimaryDisplay) {
+                                    if (!verticalTouchActive) {
+                                        if ((yChanged / screenConfig.yRange).absoluteValue >= 0.05) {
+                                            verticalTouchActive = true
+                                            touchY = event.y
+                                            touchX = event.x
+                                        }
+                                        return false
+                                    }
+                                    touchY = event.y
+                                    touchX = event.x
+                                    doVerticalTouchAction(yChanged)
+                                } else if (initTouchX < screenConfig.metrics.widthPixels * 0.95) {
+                                    // Seek (Right or Left move)
+                                    doSeekTouch(deltaY.roundToInt(), xgesturesize, false)
+                                }
                             }
                         } else {
+                            // Mouse events for the core
+                            player.sendMouseEvent(MotionEvent.ACTION_MOVE, xTouch, yTouch)
                             touchY = event.y
                             touchX = event.x
                             touchAction = TOUCH_MOVE
                             val yaw = player.fov * -xChanged / screenConfig.xRange.toFloat()
                             val pitch = player.fov * -yChanged / screenConfig.xRange.toFloat()
                             player.updateViewpoint(yaw, pitch, 0f)
+                        }
+                    }
+                    MotionEvent.ACTION_POINTER_UP -> {
+                        val pointerIndex = event.actionIndex
+                        val pointerId = event.getPointerId(pointerIndex)
+                        if (pointerId == activePointerId) {
+                            val newPointerIndex = if (pointerIndex == 0) 1 else 0
+                            if (newPointerIndex < event.pointerCount) {
+                                activePointerId = event.getPointerId(newPointerIndex)
+                                touchX = event.getX(newPointerIndex)
+                                touchY = event.getY(newPointerIndex)
+                                initTouchX = touchX
+                                initTouchY = touchY
+                            }
+                        }
+                        if (event.pointerCount - 1 == 1 && zoomState.isZoomed && player.fov == 0f && touchAction == TOUCH_IGNORE) {
+                            touchAction = TOUCH_NONE
                         }
                     }
                     MotionEvent.ACTION_UP -> {
@@ -247,14 +320,29 @@ class VideoTouchDelegate(private val player: VideoPlayerActivity,
                             player.service?.setRate(savedRate, false)
                             hideFastplay()
                             touchAction = TOUCH_NONE
+                            wasScaling = false
+                            activePointerId = MotionEvent.INVALID_POINTER_ID
                             return true
                         }
                         if ((touchControls and TOUCH_FLAG_SCREENSHOT == TOUCH_FLAG_SCREENSHOT) && touchAction == TOUCH_SCREENSHOT) {
                             player.takeScreenshot()
+                            touchAction = TOUCH_NONE
+                            wasScaling = false
+                            activePointerId = MotionEvent.INVALID_POINTER_ID
+                            return true
+                        }
+                        if (touchAction == TOUCH_PAN || wasScaling) {
+                            touchAction = TOUCH_NONE
+                            wasScaling = false
+                            touchX = -1f
+                            touchY = -1f
+                            activePointerId = MotionEvent.INVALID_POINTER_ID
+                            handler.removeCallbacksAndMessages(null)
                             return true
                         }
                         val touchSlop = ViewConfiguration.get(player).scaledTouchSlop
                         if (touchAction == TOUCH_IGNORE) touchAction = TOUCH_NONE
+                        activePointerId = MotionEvent.INVALID_POINTER_ID
 
                         // Mouse events for the core
                         player.sendMouseEvent(MotionEvent.ACTION_UP, xTouch, yTouch)
@@ -312,6 +400,19 @@ class VideoTouchDelegate(private val player: VideoPlayerActivity,
                         } else {
                             showHideUIRunnable.run()
                         }
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        if (touchAction == TOUCH_FASTPLAY) {
+                            player.overlayDelegate.hideOverlay(false)
+                            player.service?.setRate(savedRate, false)
+                            hideFastplay()
+                        }
+                        touchAction = TOUCH_NONE
+                        wasScaling = false
+                        touchX = -1f
+                        touchY = -1f
+                        activePointerId = MotionEvent.INVALID_POINTER_ID
+                        handler.removeCallbacksAndMessages(null)
                     }
                 }
                 return touchAction != TOUCH_NONE
@@ -486,12 +587,108 @@ class VideoTouchDelegate(private val player: VideoPlayerActivity,
         player.changeBrightness(delta)
     }
 
+    private fun getZoomTargetView(): View? {
+        val container = player.videoLayout ?: return null
+        if (container !== observedContainerView) {
+            observedContainerView?.removeOnLayoutChangeListener(layoutChangeListener)
+            container.addOnLayoutChangeListener(layoutChangeListener)
+            observedContainerView = container
+        }
+        val target = container.findViewById<View>(R.id.player_surface_frame) ?: container
+        if (target !== observedTargetView) {
+            observedTargetView?.removeOnLayoutChangeListener(layoutChangeListener)
+            if (target !== container) target.addOnLayoutChangeListener(layoutChangeListener)
+            observedTargetView = target
+        }
+        return target
+    }
+
+    private fun panVideo(dx: Float, dy: Float) {
+        val target = getZoomTargetView() ?: return
+        val container = player.videoLayout ?: return
+        zoomState.panBy(
+            dx = dx,
+            dy = dy,
+            targetLeft = target.left.toFloat(),
+            targetTop = target.top.toFloat(),
+            targetRight = target.right.toFloat(),
+            targetBottom = target.bottom.toFloat(),
+            containerWidth = container.width.toFloat(),
+            containerHeight = container.height.toFloat()
+        )
+        applyZoomTransform(showInfo = false)
+    }
+
+    private fun applyZoomTransform(showInfo: Boolean) {
+        val target = getZoomTargetView() ?: return
+        val container = player.videoLayout ?: return
+        zoomState.clamp(
+            targetLeft = target.left.toFloat(),
+            targetTop = target.top.toFloat(),
+            targetRight = target.right.toFloat(),
+            targetBottom = target.bottom.toFloat(),
+            containerWidth = container.width.toFloat(),
+            containerHeight = container.height.toFloat()
+        )
+        target.scaleX = zoomState.scale
+        target.scaleY = zoomState.scale
+        target.translationX = zoomState.translationX
+        target.translationY = zoomState.translationY
+        if (showInfo) {
+            val percent = (zoomState.scale * 100).roundToInt()
+            if (percent != lastDisplayedZoomPercent) {
+                lastDisplayedZoomPercent = percent
+                player.overlayDelegate.showInfo("$percent%", 1000)
+            }
+        }
+    }
+
+    fun resetZoom(showInfo: Boolean = false) {
+        val wasZoomed = zoomState.isZoomed
+        zoomState.reset()
+        lastDisplayedZoomPercent = -1
+        if (touchAction == TOUCH_PAN) touchAction = TOUCH_NONE
+        val target = player.videoLayout?.let { layout ->
+            layout.findViewById<View>(R.id.player_surface_frame) ?: layout
+        } ?: observedTargetView
+        target?.apply {
+            scaleX = 1f
+            scaleY = 1f
+            translationX = 0f
+            translationY = 0f
+        }
+        if (showInfo && wasZoomed) {
+            player.overlayDelegate.showInfo("100%", 1000)
+        }
+    }
+
+    fun release() {
+        handler.removeCallbacksAndMessages(null)
+        observedTargetView?.removeOnLayoutChangeListener(layoutChangeListener)
+        observedTargetView = null
+        observedContainerView?.removeOnLayoutChangeListener(layoutChangeListener)
+        observedContainerView = null
+    }
+
     private val mScaleListener = object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
 
-        private var savedScale: MediaPlayer.ScaleType? = null
         override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
             if (touchControls and TOUCH_FLAG_SCALE != TOUCH_FLAG_SCALE) return false
-            return screenConfig.xRange != 0 || player.fov == 0f
+            if (player.fov != 0f) {
+                val begin = screenConfig.xRange != 0
+                if (begin) wasScaling = true
+                return begin
+            }
+            if (player.isLocked || touchAction == TOUCH_FASTPLAY) return false
+            val target = getZoomTargetView() ?: return false
+            if (target.width == 0 || target.height == 0) return false
+            wasScaling = true
+            lastFocusX = detector.focusX
+            lastFocusY = detector.focusY
+            lastDisplayedZoomPercent = -1
+            handler.removeCallbacksAndMessages(null)
+            if (player.isShowing) player.overlayDelegate.hideOverlay(true)
+            return true
         }
 
         override fun onScale(detector: ScaleGestureDetector): Boolean {
@@ -501,21 +698,42 @@ class VideoTouchDelegate(private val player: VideoPlayerActivity,
                     player.fov = (player.fov + diff).coerceIn(MIN_FOV, MAX_FOV)
                     return true
                 }
+            } else if (player.fov == 0f && !player.isLocked && (touchControls and TOUCH_FLAG_SCALE == TOUCH_FLAG_SCALE)) {
+                val target = getZoomTargetView() ?: return false
+                val container = player.videoLayout ?: return false
+                val containerLoc = IntArray(2)
+                container.getLocationInWindow(containerLoc)
+                val focusX = detector.focusX - containerLoc[0]
+                val focusY = detector.focusY - containerLoc[1]
+                val prevFocusX = lastFocusX - containerLoc[0]
+                val prevFocusY = lastFocusY - containerLoc[1]
+                val zoomed = zoomState.zoomBy(
+                    scaleFactor = detector.scaleFactor,
+                    focusX = focusX,
+                    focusY = focusY,
+                    prevFocusX = prevFocusX,
+                    prevFocusY = prevFocusY,
+                    targetLeft = target.left.toFloat(),
+                    targetTop = target.top.toFloat(),
+                    targetRight = target.right.toFloat(),
+                    targetBottom = target.bottom.toFloat(),
+                    containerWidth = container.width.toFloat(),
+                    containerHeight = container.height.toFloat()
+                )
+                if (zoomed) {
+                    lastFocusX = detector.focusX
+                    lastFocusY = detector.focusY
+                    applyZoomTransform(showInfo = true)
+                    return true
+                }
             }
             return false
         }
 
         override fun onScaleEnd(detector: ScaleGestureDetector) {
             if (player.fov == 0f && !player.isLocked && (touchControls and TOUCH_FLAG_SCALE == TOUCH_FLAG_SCALE) && touchAction != TOUCH_FASTPLAY) {
-                val grow = detector.scaleFactor > 1.0f
-                if (grow && player.currentScaleType != MediaPlayer.ScaleType.SURFACE_FIT_SCREEN) {
-                    savedScale = player.currentScaleType
-                    resizeDelegate.setVideoScale(MediaPlayer.ScaleType.SURFACE_FIT_SCREEN)
-                } else if (!grow && savedScale != null) {
-                    resizeDelegate.setVideoScale(savedScale!!)
-                    savedScale = null
-                } else if (!grow && player.currentScaleType == MediaPlayer.ScaleType.SURFACE_FIT_SCREEN) {
-                    resizeDelegate.setVideoScale(MediaPlayer.ScaleType.SURFACE_BEST_FIT)
+                if (zoomState.snapToMinIfClose()) {
+                    applyZoomTransform(showInfo = true)
                 }
                 touchAction = TOUCH_NONE
             }
@@ -719,3 +937,126 @@ class VideoTouchDelegate(private val player: VideoPlayerActivity,
 }
 
 data class ScreenConfig(val metrics: DisplayMetrics, val xRange: Int, val yRange: Int, val orientation: Int)
+
+internal class VideoZoomState(
+    val minScale: Float = MIN_ZOOM,
+    val maxScale: Float = MAX_ZOOM
+) {
+    var scale: Float = minScale
+        private set
+    var translationX: Float = 0f
+        private set
+    var translationY: Float = 0f
+        private set
+
+    val isZoomed: Boolean
+        get() = scale > minScale
+
+    fun zoomBy(
+        scaleFactor: Float,
+        focusX: Float,
+        focusY: Float,
+        prevFocusX: Float,
+        prevFocusY: Float,
+        targetLeft: Float,
+        targetTop: Float,
+        targetRight: Float,
+        targetBottom: Float,
+        containerWidth: Float,
+        containerHeight: Float
+    ): Boolean {
+        if (scaleFactor.isNaN() || scaleFactor.isInfinite() || scaleFactor <= 0f) return false
+        val targetWidth = targetRight - targetLeft
+        val targetHeight = targetBottom - targetTop
+        if (targetWidth <= 0f || targetHeight <= 0f || containerWidth <= 0f || containerHeight <= 0f) return false
+
+        val prevScale = scale
+        val newScale = (prevScale * scaleFactor).coerceIn(minScale, maxScale)
+        val actualFactor = newScale / prevScale
+
+        val targetCenterX = (targetLeft + targetRight) / 2f
+        val targetCenterY = (targetTop + targetBottom) / 2f
+        val dx = focusX - targetCenterX
+        val dy = focusY - targetCenterY
+
+        val shiftedTx = translationX + (focusX - prevFocusX)
+        val shiftedTy = translationY + (focusY - prevFocusY)
+
+        scale = newScale
+        translationX = shiftedTx * actualFactor + dx * (1f - actualFactor)
+        translationY = shiftedTy * actualFactor + dy * (1f - actualFactor)
+
+        clamp(targetLeft, targetTop, targetRight, targetBottom, containerWidth, containerHeight)
+        return true
+    }
+
+    fun panBy(
+        dx: Float,
+        dy: Float,
+        targetLeft: Float,
+        targetTop: Float,
+        targetRight: Float,
+        targetBottom: Float,
+        containerWidth: Float,
+        containerHeight: Float
+    ) {
+        if (!isZoomed) return
+        translationX += dx
+        translationY += dy
+        clamp(targetLeft, targetTop, targetRight, targetBottom, containerWidth, containerHeight)
+    }
+
+    fun clamp(
+        targetLeft: Float,
+        targetTop: Float,
+        targetRight: Float,
+        targetBottom: Float,
+        containerWidth: Float,
+        containerHeight: Float
+    ) {
+        if (scale <= minScale) {
+            scale = minScale
+            translationX = 0f
+            translationY = 0f
+            return
+        }
+        val targetWidth = targetRight - targetLeft
+        val targetHeight = targetBottom - targetTop
+        if (targetWidth <= 0f || targetHeight <= 0f || containerWidth <= 0f || containerHeight <= 0f) return
+
+        val scaledW = targetWidth * scale
+        val scaledH = targetHeight * scale
+        val targetCenterX = (targetLeft + targetRight) / 2f
+        val targetCenterY = (targetTop + targetBottom) / 2f
+
+        translationX = if (scaledW <= containerWidth) {
+            0f
+        } else {
+            val minTx = containerWidth - targetCenterX - scaledW / 2f
+            val maxTx = scaledW / 2f - targetCenterX
+            translationX.coerceIn(minTx, maxTx)
+        }
+
+        translationY = if (scaledH <= containerHeight) {
+            0f
+        } else {
+            val minTy = containerHeight - targetCenterY - scaledH / 2f
+            val maxTy = scaledH / 2f - targetCenterY
+            translationY.coerceIn(minTy, maxTy)
+        }
+    }
+
+    fun snapToMinIfClose(threshold: Float = ZOOM_RESET_THRESHOLD): Boolean {
+        if (scale < threshold) {
+            reset()
+            return true
+        }
+        return false
+    }
+
+    fun reset() {
+        scale = minScale
+        translationX = 0f
+        translationY = 0f
+    }
+}
